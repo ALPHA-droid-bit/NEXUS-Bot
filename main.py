@@ -15,6 +15,7 @@ load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
 WELCOME_CHANNEL_ID = int(os.getenv("WELCOME_CHANNEL_ID", "0"))
 AUTO_ROLE_ID = int(os.getenv("AUTO_ROLE_ID", "0"))
+MOD_ROLE_ID = int(os.getenv("MOD_ROLE_ID", "0"))
 
 intents = discord.Intents.default()
 intents.members = True
@@ -48,173 +49,64 @@ def parse_seconds(time_str):
     if not td: return None
     return int(td.total_seconds())
 
-# --- LEVEL SYSTEM ---
-@bot.event
-async def on_message(message):
-    if message.author.bot:
-        await bot.process_commands(message)
-        return
+def get_mod_role(guild: discord.Guild):
+    if MOD_ROLE_ID!= 0:
+        r = guild.get_role(MOD_ROLE_ID)
+        if r: return r
+    for name in ["Moderator", "Mod", "Staff", "Admin", "Administrator"]:
+        for role in guild.roles:
+            if name.lower() in role.name.lower():
+                if role.name!= "@everyone":
+                    return role
+    return None
 
-    # XP System
-    data = load_levels()
-    user_id = str(message.author.id)
-    if user_id not in data:
-        data[user_id] = {"xp": 0, "level": 0}
+# ==================== TICKET / APPLICATION SYSTEM ====================
 
-    # cooldown 60 sec to prevent spam
-    # add random XP 5-15
-    data[user_id]["xp"] += random.randint(5, 15)
-    xp = data[user_id]["xp"]
-    level = int((xp // 100)) # 100 XP per level
+class ModApplicationModal(discord.ui.Modal, title="Moderator Application"):
+    def __init__(self):
+        super().__init__(timeout=None)
+        self.age_tz = discord.ui.TextInput(label="Age & Timezone?", placeholder="e.g. 16, EST", max_length=100, required=True)
+        self.experience = discord.ui.TextInput(label="Past mod experience?", style=discord.TextStyle.paragraph, placeholder="Where have you modded before?", max_length=500, required=True)
+        self.why = discord.ui.TextInput(label="Why do you want to be mod here?", style=discord.TextStyle.paragraph, max_length=500, required=True)
+        self.scenario = discord.ui.TextInput(label="How would you handle spam / toxicity?", style=discord.TextStyle.paragraph, placeholder="Explain your steps...", max_length=500, required=True)
+        self.activity = discord.ui.TextInput(label="Hours per week active?", placeholder="e.g. 10h/week", max_length=100, required=True)
+        self.add_item(self.age_tz)
+        self.add_item(self.experience)
+        self.add_item(self.why)
+        self.add_item(self.scenario)
+        self.add_item(self.activity)
 
-    if level > data[user_id]["level"]:
-        data[user_id]["level"] = level
-        embed = discord.Embed(title="🎉 Level Up!", description=f"{message.author.mention} reached **Level {level}**!", color=0x00ff00)
-        await message.channel.send(embed=embed)
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        mod_role = get_mod_role(guild)
 
-    save_levels(data)
-    await bot.process_commands(message)
+        category = None
+        for cat in guild.categories:
+            if "APPLICATION" in cat.name.upper() or "TICKET" in cat.name.upper():
+                category = cat
+                break
+        if not category:
+            try:
+                category = await guild.create_category("MOD APPLICATIONS")
+            except:
+                category = None
 
-@bot.command(name="rank")
-async def rank(ctx, member: discord.Member = None):
-    member = member or ctx.author
-    data = load_levels()
-    user_id = str(member.id)
-    if user_id not in data:
-        return await ctx.send("No XP yet. Start chatting!")
-    xp = data[user_id]["xp"]
-    level = data[user_id]["level"]
-    next_level_xp = (level + 1) * 100
-    embed = discord.Embed(title=f"{member.name}'s Rank", color=0xff6b35)
-    embed.add_field(name="Level", value=level, inline=True)
-    embed.add_field(name="XP", value=f"{xp}/{next_level_xp}", inline=True)
-    embed.set_thumbnail(url=member.display_avatar.url)
-    await ctx.send(embed=embed)
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            interaction.user: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True, attach_files=True),
+            guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True, embed_links=True)
+        }
+        if mod_role:
+            overwrites[mod_role] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
 
-@bot.command(name="leaderboard", aliases=["lb"])
-async def leaderboard(ctx):
-    data = load_levels()
-    sorted_users = sorted(data.items(), key=lambda x: x[1]["xp"], reverse=True)[:10]
-    embed = discord.Embed(title="🏆 NEXUS Leaderboard", color=0xffd700)
-    desc = ""
-    for i, (uid, info) in enumerate(sorted_users, 1):
+        channel_name = f"app-{interaction.user.name.lower().replace(' ', '-')[:20]}-{random.randint(100,999)}"
         try:
-            user = await bot.fetch_user(int(uid))
-            desc += f"**{i}. {user.name}** - Level {info['level']} ({info['xp']} XP)\n"
-        except:
-            pass
-    embed.description = desc or "No data yet"
-    await ctx.send(embed=embed)
+            app_channel = await guild.create_text_channel(name=channel_name, category=category, overwrites=overwrites, reason=f"Mod app from {interaction.user}", topic=f"Application from {interaction.user.id}")
+        except Exception as e:
+            return await interaction.followup.send(f"❌ Could not create ticket channel: {e}", ephemeral=True)
 
-# --- GIVEAWAY SYSTEM ---
-@bot.command(name="gstart", aliases=["giveaway"])
-@commands.has_permissions(manage_messages=True)
-async def gstart(ctx, time: str, winners: int, *, prize: str):
-    seconds = parse_seconds(time)
-    if not seconds or seconds < 60 or seconds > 86400*7:
-        return await ctx.send("❌ Time must be like `10m` `1h` `24h` (min 1m, max 7d)")
-
-    embed = discord.Embed(title="🎉 GIVEAWAY 🎉", description=f"**Prize: {prize}**\nReact with 🎉 to enter!\nWinners: {winners}\nEnds in: {time}\nHosted by: {ctx.author.mention}", color=0xff6b35)
-    embed.set_footer(text=f"Ends in {time}")
-    msg = await ctx.send(embed=embed)
-    await msg.add_reaction("🎉")
-
-    await asyncio.sleep(seconds)
-
-    # Fetch again to get new reactions
-    msg = await ctx.channel.fetch_message(msg.id)
-    reaction = discord.utils.get(msg.reactions, emoji="🎉")
-    if not reaction:
-        return await ctx.send("No one entered the giveaway.")
-
-    users = [user async for user in reaction.users() if not user.bot]
-    if len(users) == 0:
-        return await ctx.send("No valid entries.")
-
-    winners_list = random.sample(users, min(winners, len(users)))
-    winners_mentions = ", ".join([w.mention for w in winners_list])
-
-    embed2 = discord.Embed(title="🎉 Giveaway Ended!", description=f"**Prize: {prize}**\nWinners: {winners_mentions}", color=0x00ff00)
-    await ctx.send(embed=embed2)
-    await ctx.send(f"Congratulations {winners_mentions}! You won **{prize}**!")
-
-# --- HELP COMMAND ---
-@bot.command(name="help")
-async def help_cmd(ctx):
-    embed = discord.Embed(title="🤖 NEXUS MC - Commands", description="Prefix: `!`", color=0xff6b35)
-    embed.add_field(name="⚡ General", value="`!ping` - Bot latency\n`!help` - This list\n`!rank [@user]` - Check level\n`!leaderboard` - Top 10", inline=False)
-    embed.add_field(name="🎉 Giveaways", value="`!gstart 10m 1w Nitro` - Start giveaway (time, winners, prize)\nExample: `!gstart 1h 1w Free VIP`", inline=False)
-    embed.add_field(name="🔇 Moderation", value="`!clear 10` - Clear messages\n`!mute @user 10m reason` (1m to 24h)\n`!unmute @user`\n`!kick @user reason`\n`!ban @user reason`\n`!unban ID`", inline=False)
-    embed.add_field(name="🔒 Lockdown", value="`!lockdown` - Lock channel\n`!unlock` - Unlock channel", inline=False)
-    embed.set_footer(text="NEXUS MC - 24/7 Online")
-    await ctx.send(embed=embed)
-
-# --- OLD MOD COMMANDS (kept) ---
-@bot.command(name="ping")
-async def ping(ctx):
-    await ctx.send(f"Pong! {round(bot.latency * 1000)}ms")
-
-@bot.command(name="clear", aliases=["purge"])
-@commands.has_permissions(manage_messages=True)
-async def clear(ctx, amount: int = 10):
-    deleted = await ctx.channel.purge(limit=amount + 1)
-    await ctx.send(f"✅ Deleted {len(deleted)-1}", delete_after=3)
-
-@bot.command(name="mute")
-@commands.has_permissions(moderate_members=True)
-async def mute(ctx, member: discord.Member, time: str = "10m", *, reason="No reason"):
-    duration = parse_time(time)
-    if not duration or duration > timedelta(hours=24): return await ctx.send("❌ Use 1m to 24h")
-    await member.timeout(duration, reason=reason)
-    await ctx.send(f"🔇 Muted {member.mention} for {time}")
-
-@bot.command(name="unmute")
-@commands.has_permissions(moderate_members=True)
-async def unmute(ctx, member: discord.Member):
-    await member.timeout(None)
-    await ctx.send(f"✅ Unmuted {member.mention}")
-
-@bot.command(name="lockdown")
-@commands.has_permissions(manage_channels=True)
-async def lockdown(ctx):
-    await ctx.channel.set_permissions(ctx.guild.default_role, send_messages=False)
-    await ctx.send("🔒 Locked")
-
-@bot.command(name="unlock")
-@commands.has_permissions(manage_channels=True)
-async def unlock(ctx):
-    await ctx.channel.set_permissions(ctx.guild.default_role, send_messages=None)
-    await ctx.send("🔓 Unlocked")
-
-@bot.command(name="kick")
-@commands.has_permissions(kick_members=True)
-async def kick(ctx, member: discord.Member, *, reason="No reason"):
-    await member.kick(reason=reason)
-    await ctx.send(f"👢 Kicked {member}")
-
-@bot.command(name="ban")
-@commands.has_permissions(ban_members=True)
-async def ban(ctx, member: discord.Member, *, reason="No reason"):
-    await member.ban(reason=reason)
-    await ctx.send(f"🔨 Banned {member}")
-
-@bot.command(name="unban")
-@commands.has_permissions(ban_members=True)
-async def unban(ctx, *, user_id: int):
-    user = await bot.fetch_user(user_id)
-    await ctx.guild.unban(user)
-    await ctx.send(f"✅ Unbanned {user}")
-
-@bot.event
-async def on_member_join(member):
-    if AUTO_ROLE_ID!= 0:
-        role = member.guild.get_role(AUTO_ROLE_ID)
-        if role:
-            try: await member.add_roles(role)
-            except: pass
-    if WELCOME_CHANNEL_ID!= 0:
-        channel = bot.get_channel(WELCOME_CHANNEL_ID)
-        if channel:
-            await channel.send(embed=discord.Embed(title="Welcome!", description=f"Welcome {member.mention}!", color=0xff6b35))
-
-bot.run(TOKEN)
+        embed = discord.Embed(title=f"New Mod Application - {interaction.user}", color=0xFFD700, timestamp=discord.utils.utcnow())
+        embed.set_thumbnail(url=interaction.user.display_avatar.url if interaction.user.display_avatar else None)
+        embed.add_field(name="Applicant", value=f"{interaction.user.mention} `{interaction.user.id}`", inline=False)
+        embed.add_field(name="Age &
