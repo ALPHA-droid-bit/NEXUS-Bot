@@ -1,6 +1,11 @@
 from flask import Flask
 from threading import Thread
+import os
+import discord
+from discord.ext import commands
+from dotenv import load_dotenv
 
+# --- 24/7 Keep Alive for Render ---
 app = Flask('')
 @app.route('/')
 def home():
@@ -10,23 +15,16 @@ def run():
     app.run(host='0.0.0.0', port=8080)
 
 Thread(target=run).start()
-import discord
-from discord.ext import tasks, commands
-from mcstatus import JavaServer
-import os
-from dotenv import load_dotenv
-import asyncio
+# ----------------------------------
 
-load_dotenv()
+load_dotenv() # loads .env locally, on Render it uses Environment Variables
+
+# --- CONFIG ---
 TOKEN = os.getenv("DISCORD_TOKEN")
-MC_IP = "theforgeserver2.feathermc.gg"
-WELCOME_ID = int(os.getenv("WELCOME_CHANNEL_ID", "0"))
-AUTO_ROLE_ID = int(os.getenv("AUTO_ROLE_ID", "0")) # <- put your role id in .env
+WELCOME_CHANNEL_ID = int(os.getenv("WELCOME_CHANNEL_ID", "0"))
+AUTO_ROLE_ID = int(os.getenv("AUTO_ROLE_ID", "0"))
 
-# BAD WORDS FOR AUTOMOD
-BAD_WORDS = ["nigger", "nigga", "faggot", "retard"] # add more
-SPAM = {}
-
+# --- INTENTS ---
 intents = discord.Intents.default()
 intents.members = True
 intents.message_content = True
@@ -35,73 +33,98 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 
 @bot.event
 async def on_ready():
-    print(f"✅ Logged in as {bot.user}")
-    check_mc.start()
+    print(f"Logged in as {bot.user} | NEXUS is online!")
+    await bot.change_presence(activity=discord.Game(name="NEXUS MC | !help"))
 
-# --- AUTO ROLE + WELCOME ---
 @bot.event
 async def on_member_join(member):
-    # 1. Auto Role
+    # Auto Role
     if AUTO_ROLE_ID != 0:
         role = member.guild.get_role(AUTO_ROLE_ID)
         if role:
             try:
-                await member.add_roles(role, reason="AutoRole")
-                print(f"Gave {role.name} to {member.name}")
+                await member.add_roles(role)
             except:
-                print("Can't give role - move NEXUS role higher!")
+                pass
+    
+    # Welcome Message
+    if WELCOME_CHANNEL_ID != 0:
+        channel = bot.get_channel(WELCOME_CHANNEL_ID)
+        if channel:
+            embed = discord.Embed(
+                title="Welcome to NEXUS!",
+                description=f"Welcome {member.mention} to **{member.guild.name}**! 🚀",
+                color=0xff6b35
+            )
+            await channel.send(embed=embed)
 
-    # 2. Welcome
-    channel = bot.get_channel(WELCOME_ID)
-    if channel:
-        embed = discord.Embed(
-            title=f"WELCOME TO THE FORGE, {member.name}!",
-            description=f"You are member #{member.guild.member_count}\nMC IP: `{MC_IP}`",
-            color=0x9d4eff
-        )
-        await channel.send(f"{member.mention}", embed=embed)
+# --- BASIC COMMANDS ---
+@bot.command()
+async def ping(ctx):
+    await ctx.send(f"Pong! {round(bot.latency * 1000)}ms")
 
-# --- SIMPLE AUTOMOD ---
-@bot.event
-async def on_message(message):
-    if message.author.bot:
-        return
-
-    # Anti bad words
-    if any(w in message.content.lower() for w in BAD_WORDS):
-        await message.delete()
-        await message.channel.send(f"{message.author.mention} watch your language! ⚠️", delete_after=5)
-        return
-
-    # Anti links (for non-mods)
-    if "http://" in message.content or "https://" in message.content or "discord.gg" in message.content:
-        if not message.author.guild_permissions.manage_messages:
-            await message.delete()
-            await message.channel.send(f"{message.author.mention} no links! 🔗", delete_after=5)
-            return
-
-    # Anti spam (4 messages in 5 sec = mute)
-    user_id = message.author.id
-    now = asyncio.get_event_loop().time()
-    if user_id not in SPAM:
-        SPAM[user_id] = []
-    SPAM[user_id] = [t for t in SPAM[user_id] if now - t < 5]
-    SPAM[user_id].append(now)
-    if len(SPAM[user_id]) > 4:
-        await message.channel.send(f"{message.author.mention} stop spamming! 🤫", delete_after=5)
-        # you can add timeout here
-
-    await bot.process_commands(message)
-
-@tasks.loop(seconds=60)
-async def check_mc():
+# --- MODERATION COMMANDS ---
+@bot.command(name="kick")
+@commands.has_permissions(kick_members=True)
+async def kick(ctx, member: discord.Member, *, reason="No reason provided"):
+    if member.top_role >= ctx.author.top_role and ctx.author.id != ctx.guild.owner_id:
+        return await ctx.send("❌ You can't kick someone with higher/equal role than you.")
+    if member.id == ctx.guild.owner_id:
+        return await ctx.send("❌ Can't kick the server owner.")
+    
     try:
-        server = JavaServer.lookup(MC_IP)
-        status = server.status()
-        activity = discord.Activity(type=discord.ActivityType.watching, name=f"🟢 {status.players.online}/{status.players.max} ONLINE")
-        await bot.change_presence(activity=activity)
-    except:
-        activity = discord.Activity(type=discord.ActivityType.watching, name="🔴 MC OFFLINE")
-        await bot.change_presence(activity=activity)
+        await member.kick(reason=f"Kicked by {ctx.author}: {reason}")
+        embed = discord.Embed(title="👢 Member Kicked", color=0xff6b35)
+        embed.add_field(name="User", value=f"{member} ({member.id})")
+        embed.add_field(name="By", value=ctx.author.mention)
+        embed.add_field(name="Reason", value=reason, inline=False)
+        await ctx.send(embed=embed)
+    except Exception as e:
+        await ctx.send(f"Failed to kick: {e}")
+
+@bot.command(name="ban")
+@commands.has_permissions(ban_members=True)
+async def ban(ctx, member: discord.Member, *, reason="No reason provided"):
+    if member.top_role >= ctx.author.top_role and ctx.author.id != ctx.guild.owner_id:
+        return await ctx.send("❌ You can't ban someone with higher/equal role than you.")
+    
+    try:
+        await member.ban(reason=f"Banned by {ctx.author}: {reason}")
+        embed = discord.Embed(title="🔨 Member Banned", color=0xff0000)
+        embed.add_field(name="User", value=f"{member} ({member.id})")
+        embed.add_field(name="By", value=ctx.author.mention)
+        embed.add_field(name="Reason", value=reason, inline=False)
+        await ctx.send(embed=embed)
+    except Exception as e:
+        await ctx.send(f"Failed to ban: {e}")
+
+@bot.command(name="unban")
+@commands.has_permissions(ban_members=True)
+async def unban(ctx, *, user_id: str):
+    try:
+        # Allows both ID and Name#1234
+        if user_id.isdigit():
+            user = await bot.fetch_user(int(user_id))
+        else:
+            # if they did !unban username, try to parse
+            user = await bot.fetch_user(int(user_id.strip("<@!>")))
+
+        await ctx.guild.unban(user)
+        await ctx.send(f"✅ Unbanned **{user}**")
+    except Exception as e:
+        await ctx.send(f"Failed to unban. Make sure you use the ID: `!unban 123456789` \nError: {e}")
+
+@kick.error
+@ban.error
+@unban.error
+async def mod_error(ctx, error):
+    if isinstance(error, commands.MissingPermissions):
+        await ctx.send("❌ You don't have permission.")
+    elif isinstance(error, commands.MemberNotFound):
+        await ctx.send("❌ Member not found. Use `@mention`")
+    elif isinstance(error, commands.MissingRequiredArgument):
+        await ctx.send(f"Usage: `{ctx.prefix}{ctx.command.name} @user [reason]`")
+    else:
+        print(error)
 
 bot.run(TOKEN)
